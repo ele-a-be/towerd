@@ -51,13 +51,24 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o t
   Apollo service state and active stream detection.
 - `POST /api/apollo/restart`: restart `apollo_service`.
 - `POST /api/config/apply`: atomically apply allowlisted Apollo config files
-  (`sunshine.conf`, `apps.json`) and ops scripts (`ops/*.ps1`) with timestamped
-  backups; optionally restart Apollo.
+  (`sunshine.conf`, `apps.json`), ops scripts (`ops/*.ps1`), data templates
+  (`data/*`) and the towerd `config.json`, with timestamped backups; optionally
+  restart Apollo and/or schedule a delayed towerd restart.
+- `POST /api/config/restore`: restore files from validated backup paths under
+  `backup_dir`, optionally restarting Apollo/towerd (used for rollbacks).
 - `POST /api/ops/run`: run an allowlisted script from `ops_dir` with separate
   arguments and a timeout (no shell interpolation).
 - `POST /api/tower/force-mode`: set `busy`, `idle` or `auto`.
 - `POST /api/admin/update`: download a pinned `ele-a-be/towerd` release asset,
-  verify its SHA-256 and self-update via a detached PowerShell helper.
+  verify its SHA-256 and self-update via a detached PowerShell helper that
+  checks `/healthz` and restores the previous binary if the new one fails.
+- `POST /api/ops/run` with `interactive: true` writes a job under
+  `C:\ProgramData\towerd\jobs` and the `ele-a-be-interactive-runner` scheduled
+  task executes it in the logged-in desktop session (screenshots, input,
+  launching games).
 
 Config additions (defaults): `api_listen`, `api_token_file`,
-`apollo_config_dir`, `apollo_service`, `ops_dir`, `backup_dir`.
+`apollo_config_dir`, `apollo_service`, `ops_dir`, `data_dir`, `backup_dir`.
+
+Release builds stamp the full commit SHA into the binary version
+(`-X main.towerdVersion=...`), which the Hub verifies after self-updates.

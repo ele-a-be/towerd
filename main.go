@@ -203,6 +203,21 @@ func detectGame(procs []procInfo, cfg Config) (bool, string) {
 	return false, ""
 }
 
+// apolloStreamPort reports whether a local TCP port belongs to the Apollo
+// streaming/control port range. Outbound connections from Sunshine (update
+// checks, telemetry, webhooks) use ephemeral local ports and must not be
+// mistaken for an active client stream.
+func apolloStreamPort(port int) bool {
+	if port >= 47998 && port <= 48010 {
+		return true
+	}
+	switch port {
+	case 47984, 47989, 47990:
+		return true
+	}
+	return false
+}
+
 func detectApolloStream(procs []procInfo, cfg Config) (bool, string) {
 	apolloPIDs := map[string]bool{}
 	for _, proc := range procs {
@@ -228,9 +243,18 @@ func detectApolloStream(procs []procInfo, cfg Config) (bool, string) {
 		if !strings.EqualFold(fields[3], "ESTABLISHED") {
 			continue
 		}
-		if apolloPIDs[fields[len(fields)-1]] {
-			return true, "Apollo stream active: " + fields[1] + " -> " + fields[2]
+		if !apolloPIDs[fields[len(fields)-1]] {
+			continue
 		}
+		local := fields[1]
+		if idx := strings.LastIndex(local, ":"); idx >= 0 {
+			local = local[idx+1:]
+		}
+		port, err := strconv.Atoi(local)
+		if err != nil || !apolloStreamPort(port) {
+			continue
+		}
+		return true, "Apollo stream active: " + fields[1] + " -> " + fields[2]
 	}
 	return false, ""
 }
@@ -273,7 +297,7 @@ func vmState(name string) string {
 
 func vmPower(action, name string) error {
 	script := fmt.Sprintf("%s-VM -Name '%s' -ErrorAction Stop | Out-Null", action, psQuote(name))
-	_, err := powerShell(script, 90*time.Second)
+	_, err := powerShell(script, 180*time.Second)
 	return err
 }
 
@@ -356,11 +380,12 @@ func (d *daemon) run(ctx context.Context) {
 		if busy {
 			idleSince = time.Time{}
 			if state == "running" {
+				d.log.printf("gaming detected (%s): saving VM %s", reason, d.cfg.VMName)
 				if err := vmPower("Save", d.cfg.VMName); err != nil {
 					d.log.printf("save VM failed: %v", err)
 					state = vmState(d.cfg.VMName)
 				} else {
-					d.log.printf("gaming detected (%s): saved VM %s", reason, d.cfg.VMName)
+					d.log.printf("saved VM %s", d.cfg.VMName)
 					state = "saved"
 				}
 			}

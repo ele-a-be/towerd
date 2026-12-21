@@ -432,7 +432,9 @@ func (d *daemon) handleAPIConfigApply(w http.ResponseWriter, r *http.Request) {
 func (d *daemon) scheduleRestart() error {
 	scriptPath := `C:\ProgramData\towerd\restart.ps1`
 	script := `Start-Sleep -Seconds 2
-Restart-Service -Name 'towerd' -Force
+Stop-Service -Name 'towerd' -Force
+Start-Sleep -Seconds 2
+Start-Service -Name 'towerd'
 `
 	if err := os.WriteFile(scriptPath, []byte(script), 0o644); err != nil {
 		return err

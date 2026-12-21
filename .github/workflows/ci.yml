@@ -16,4 +16,4 @@ jobs:
       - name: Scan for committed secrets
         run: nix shell nixpkgs#gitleaks -c gitleaks detect --no-git --source . --redact --exit-code 1
       - name: Build Windows binary
-        run: nix shell nixpkgs#go -c bash -c 'GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o towerd-windows-amd64.exe .'
+        run: nix shell nixpkgs#go -c bash -c 'GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.towerdVersion=${GITHUB_SHA}" -o towerd-windows-amd64.exe .'

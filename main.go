@@ -29,7 +29,7 @@ const (
 	forcePath  = `C:\ProgramData\towerd\force-mode.txt`
 )
 
-const towerdVersion = "0.2.0"
+var towerdVersion = "0.2.0"
 
 type Config struct {
 	VMName              string   `json:"vm_name"`

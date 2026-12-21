@@ -16,7 +16,7 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
       - name: Build Windows binary
         run: |
-          nix shell nixpkgs#go -c bash -c 'GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o towerd-windows-amd64.exe .'
+          nix shell nixpkgs#go -c bash -c 'GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.towerdVersion=${GITHUB_SHA}" -o towerd-windows-amd64.exe .'
           sha256sum towerd-windows-amd64.exe > towerd-windows-amd64.exe.sha256
           cat towerd-windows-amd64.exe.sha256
       - name: Publish deploy release

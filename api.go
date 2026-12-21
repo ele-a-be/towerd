@@ -90,6 +90,7 @@ func (d *daemon) startAPI(ctx context.Context) {
 	mux.HandleFunc("GET /api/metrics", auth(d.handleAPIMetrics))
 	mux.HandleFunc("POST /api/apollo/restart", auth(d.handleAPIRestartApollo))
 	mux.HandleFunc("POST /api/config/apply", auth(d.handleAPIConfigApply))
+	mux.HandleFunc("POST /api/config/restore", auth(d.handleAPIConfigRestore))
 	mux.HandleFunc("POST /api/ops/run", auth(d.handleAPIOpsRun))
 	mux.HandleFunc("POST /api/tower/force-mode", auth(d.handleAPIForceMode))
 	mux.HandleFunc("POST /api/admin/update", auth(d.handleAPIUpdate))
@@ -254,7 +255,9 @@ type configApplyRequest struct {
 	Apollo        map[string]string `json:"apollo"`
 	Ops           map[string]string `json:"ops"`
 	Data          map[string]string `json:"data"`
+	TowerdConfig  string            `json:"towerd_config"`
 	RestartApollo bool              `json:"restart_apollo"`
+	RestartTowerd bool              `json:"restart_towerd"`
 }
 
 func backupFile(src, backupDir, name string, stamp string) (string, error) {
@@ -375,6 +378,31 @@ func (d *daemon) handleAPIConfigApply(w http.ResponseWriter, r *http.Request) {
 		}
 		written = append(written, target)
 	}
+	if req.TowerdConfig != "" {
+		data, err := base64.StdEncoding.DecodeString(req.TowerdConfig)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, apiError{Error: "invalid base64 for towerd config"})
+			return
+		}
+		var check Config
+		if err := json.Unmarshal(data, &check); err != nil {
+			writeJSON(w, http.StatusBadRequest, apiError{Error: "invalid towerd config: " + err.Error()})
+			return
+		}
+		backup, err := backupFile(configPath, filepath.Join(d.cfg.BackupDir, "config"), "config.json", stamp)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, apiError{Error: "backup towerd config: " + err.Error()})
+			return
+		}
+		if backup != "" {
+			backups = append(backups, backup)
+		}
+		if err := writeAtomic(configPath, data, 0o644); err != nil {
+			writeJSON(w, http.StatusInternalServerError, apiError{Error: "write towerd config: " + err.Error()})
+			return
+		}
+		written = append(written, configPath)
+	}
 	restarted := false
 	if req.RestartApollo {
 		if err := d.restartApollo(); err != nil {
@@ -383,12 +411,156 @@ func (d *daemon) handleAPIConfigApply(w http.ResponseWriter, r *http.Request) {
 		}
 		restarted = true
 	}
+	towerdRestart := false
+	if req.RestartTowerd {
+		if err := d.scheduleRestart(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "written": written, "backups": backups})
+			return
+		}
+		towerdRestart = true
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":               true,
-		"written":          written,
-		"backups":          backups,
-		"apollo_restarted": restarted,
-		"status":           d.currentStatus(),
+		"ok":                       true,
+		"written":                  written,
+		"backups":                  backups,
+		"apollo_restarted":         restarted,
+		"towerd_restart_scheduled": towerdRestart,
+		"status":                   d.currentStatus(),
+	})
+}
+
+func (d *daemon) scheduleRestart() error {
+	scriptPath := `C:\ProgramData\towerd\restart.ps1`
+	script := `Start-Sleep -Seconds 2
+Restart-Service -Name 'towerd' -Force
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o644); err != nil {
+		return err
+	}
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", scriptPath)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+type configRestoreRequest struct {
+	Backups       []string `json:"backups"`
+	RestartApollo bool     `json:"restart_apollo"`
+	RestartTowerd bool     `json:"restart_towerd"`
+}
+
+func (d *daemon) handleAPIConfigRestore(w http.ResponseWriter, r *http.Request) {
+	var req configRestoreRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, apiError{Error: "invalid restore payload"})
+		return
+	}
+	if len(req.Backups) == 0 {
+		writeJSON(w, http.StatusBadRequest, apiError{Error: "no backups provided"})
+		return
+	}
+	if len(req.Backups) > 100 {
+		writeJSON(w, http.StatusBadRequest, apiError{Error: "too many backups"})
+		return
+	}
+	backupRoot := filepath.Clean(d.cfg.BackupDir)
+	stamp := time.Now().UTC().Format("20060102T150405Z")
+	restored := make([]string, 0)
+	for _, rawPath := range req.Backups {
+		clean := filepath.Clean(rawPath)
+		rel, err := filepath.Rel(backupRoot, clean)
+		if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+			writeJSON(w, http.StatusBadRequest, apiError{Error: "backup path outside backup dir: " + rawPath})
+			return
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if len(parts) < 3 {
+			writeJSON(w, http.StatusBadRequest, apiError{Error: "invalid backup path: " + rawPath})
+			return
+		}
+		info, err := os.Stat(clean)
+		if err != nil || info.IsDir() {
+			writeJSON(w, http.StatusBadRequest, apiError{Error: "backup not found: " + rawPath})
+			return
+		}
+		var target string
+		switch parts[0] {
+		case "apollo":
+			name := parts[len(parts)-1]
+			if !apolloAllowed[name] {
+				writeJSON(w, http.StatusBadRequest, apiError{Error: "file not allowed: " + name})
+				return
+			}
+			target = filepath.Join(d.cfg.ApolloConfigDir, name)
+		case "ops":
+			name := parts[len(parts)-1]
+			if !opsNamePattern.MatchString(strings.TrimSuffix(name, ".ps1")) || !strings.HasSuffix(name, ".ps1") {
+				writeJSON(w, http.StatusBadRequest, apiError{Error: "ops script name not allowed: " + name})
+				return
+			}
+			target = filepath.Join(d.cfg.OpsDir, name)
+		case "data":
+			name := parts[len(parts)-1]
+			if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$`).MatchString(name) {
+				writeJSON(w, http.StatusBadRequest, apiError{Error: "data file name not allowed: " + name})
+				return
+			}
+			target = filepath.Join(d.cfg.DataDir, name)
+		case "config":
+			if parts[len(parts)-1] != "config.json" {
+				writeJSON(w, http.StatusBadRequest, apiError{Error: "config backup must be config.json"})
+				return
+			}
+			target = configPath
+		default:
+			writeJSON(w, http.StatusBadRequest, apiError{Error: "unsupported backup category: " + parts[0]})
+			return
+		}
+		data, err := os.ReadFile(clean)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, apiError{Error: "read backup " + rawPath + ": " + err.Error()})
+			return
+		}
+		if parts[0] == "config" {
+			var check Config
+			if err := json.Unmarshal(data, &check); err != nil {
+				writeJSON(w, http.StatusBadRequest, apiError{Error: "backup config.json is invalid: " + err.Error()})
+				return
+			}
+		}
+		if _, err := backupFile(target, filepath.Join(d.cfg.BackupDir, "pre-restore"), filepath.Base(target), stamp); err != nil {
+			writeJSON(w, http.StatusInternalServerError, apiError{Error: "backup current " + filepath.Base(target) + ": " + err.Error()})
+			return
+		}
+		if err := writeAtomic(target, data, 0o644); err != nil {
+			writeJSON(w, http.StatusInternalServerError, apiError{Error: "restore " + filepath.Base(target) + ": " + err.Error()})
+			return
+		}
+		restored = append(restored, target)
+	}
+	restarted := false
+	if req.RestartApollo {
+		if err := d.restartApollo(); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "restored": restored})
+			return
+		}
+		restarted = true
+	}
+	towerdRestart := false
+	if req.RestartTowerd {
+		if err := d.scheduleRestart(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "restored": restored})
+			return
+		}
+		towerdRestart = true
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                       true,
+		"restored":                 restored,
+		"apollo_restarted":         restarted,
+		"towerd_restart_scheduled": towerdRestart,
 	})
 }
 
@@ -629,9 +801,28 @@ func (d *daemon) handleAPIUpdate(w http.ResponseWriter, r *http.Request) {
 	script := `Start-Sleep -Seconds 3
 Stop-Service -Name 'towerd' -Force
 Start-Sleep -Seconds 2
-Copy-Item -LiteralPath 'C:\ProgramData\towerd\towerd.exe.new' -Destination 'C:\ProgramData\towerd\towerd.exe' -Force
-Start-Service -Name 'towerd'
-Remove-Item -LiteralPath 'C:\ProgramData\towerd\towerd.exe.new' -Force -ErrorAction SilentlyContinue
+$prev = 'C:\ProgramData\towerd\towerd.exe.prev'
+$exe = 'C:\ProgramData\towerd\towerd.exe'
+$new = 'C:\ProgramData\towerd\towerd.exe.new'
+if (Test-Path -LiteralPath $exe) { Copy-Item -LiteralPath $exe -Destination $prev -Force }
+Copy-Item -LiteralPath $new -Destination $exe -Force
+try { Start-Service -Name 'towerd' } catch { }
+$ok = $false
+for ($i = 0; $i -lt 10; $i++) {
+    Start-Sleep -Seconds 1
+    try {
+        $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri 'http://127.0.0.1:47991/healthz'
+        if ($r.StatusCode -eq 200) { $ok = $true; break }
+    } catch { }
+}
+if (-not $ok) {
+    if (Test-Path -LiteralPath $prev) { Copy-Item -LiteralPath $prev -Destination $exe -Force }
+    try { Start-Service -Name 'towerd' } catch { }
+    try { Set-Content -LiteralPath 'C:\ProgramData\towerd\update-failed.txt' -Value ('update failed at ' + (Get-Date).ToString('o')) -Encoding ASCII } catch { }
+} else {
+    try { Remove-Item -LiteralPath 'C:\ProgramData\towerd\update-failed.txt' -Force -ErrorAction SilentlyContinue } catch { }
+}
+Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
 `
 	if err := os.WriteFile(scriptPath, []byte(script), 0o644); err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError{Error: "write updater: " + err.Error()})

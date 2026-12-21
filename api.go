@@ -253,6 +253,7 @@ func (d *daemon) handleAPIRestartApollo(w http.ResponseWriter, _ *http.Request) 
 type configApplyRequest struct {
 	Apollo        map[string]string `json:"apollo"`
 	Ops           map[string]string `json:"ops"`
+	Data          map[string]string `json:"data"`
 	RestartApollo bool              `json:"restart_apollo"`
 }
 
@@ -349,6 +350,31 @@ func (d *daemon) handleAPIConfigApply(w http.ResponseWriter, r *http.Request) {
 		}
 		written = append(written, target)
 	}
+	for name, encoded := range req.Data {
+		if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$`).MatchString(name) {
+			writeJSON(w, http.StatusBadRequest, apiError{Error: "data file name not allowed: " + name})
+			return
+		}
+		data, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, apiError{Error: "invalid base64 for " + name})
+			return
+		}
+		target := filepath.Join(d.cfg.DataDir, name)
+		backup, err := backupFile(target, filepath.Join(d.cfg.BackupDir, "data"), name, stamp)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, apiError{Error: "backup " + name + ": " + err.Error()})
+			return
+		}
+		if backup != "" {
+			backups = append(backups, backup)
+		}
+		if err := writeAtomic(target, data, 0o644); err != nil {
+			writeJSON(w, http.StatusInternalServerError, apiError{Error: "write " + name + ": " + err.Error()})
+			return
+		}
+		written = append(written, target)
+	}
 	restarted := false
 	if req.RestartApollo {
 		if err := d.restartApollo(); err != nil {
@@ -370,6 +396,7 @@ type opsRunRequest struct {
 	Name           string   `json:"name"`
 	Args           []string `json:"args"`
 	TimeoutSeconds int      `json:"timeout_seconds"`
+	Interactive    bool     `json:"interactive"`
 }
 
 func (d *daemon) handleAPIOpsRun(w http.ResponseWriter, r *http.Request) {
@@ -405,12 +432,28 @@ func (d *daemon) handleAPIOpsRun(w http.ResponseWriter, r *http.Request) {
 	if timeout > 1800 {
 		timeout = 1800
 	}
+	start := time.Now()
+	if req.Interactive {
+		exitCode, output, err := d.runInteractiveOps(req.Name, req.Args, timeout)
+		if err != nil && output == "" {
+			writeJSON(w, http.StatusBadGateway, apiError{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          exitCode == 0 && err == nil,
+			"exit_code":   exitCode,
+			"output":      output,
+			"duration_ms": time.Since(start).Milliseconds(),
+			"name":        req.Name,
+			"interactive": true,
+		})
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeout)*time.Second)
 	defer cancel()
 	args := []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script}
 	args = append(args, req.Args...)
 	cmd := exec.CommandContext(ctx, "powershell.exe", args...)
-	start := time.Now()
 	var out bytes.Buffer
 	cmd.Stdout = &limitedWriter{buf: &out, remaining: 256 << 10}
 	cmd.Stderr = cmd.Stdout
@@ -437,6 +480,58 @@ func (d *daemon) handleAPIOpsRun(w http.ResponseWriter, r *http.Request) {
 		"duration_ms": time.Since(start).Milliseconds(),
 		"name":        req.Name,
 	})
+}
+
+type interactiveJob struct {
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Args           []string `json:"args"`
+	TimeoutSeconds int      `json:"timeout_seconds"`
+	CreatedAt      string   `json:"created_at"`
+}
+
+type interactiveResult struct {
+	OK       bool   `json:"ok"`
+	ExitCode int    `json:"exit_code"`
+	Output   string `json:"output"`
+	Name     string `json:"name"`
+}
+
+func (d *daemon) runInteractiveOps(name string, args []string, timeoutSeconds int) (int, string, error) {
+	jobsDir := `C:\ProgramData\towerd\jobs`
+	if err := os.MkdirAll(jobsDir, 0o755); err != nil {
+		return 1, "", err
+	}
+	id := "job-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	job := interactiveJob{ID: id, Name: name, Args: args, TimeoutSeconds: timeoutSeconds, CreatedAt: time.Now().Format(time.RFC3339)}
+	raw, _ := json.Marshal(job)
+	jobPath := filepath.Join(jobsDir, id+".json")
+	if err := writeAtomic(jobPath, raw, 0o644); err != nil {
+		return 1, "", err
+	}
+	// Trigger the interactive runner scheduled task; if it is already running,
+	// the single-instance mutex makes the new instance exit and the existing
+	// runner picks up the job.
+	_ = exec.Command("schtasks.exe", "/Run", "/TN", "ele-a-be-interactive-runner").Run()
+	resultPath := filepath.Join(jobsDir, id+".result.json")
+	deadline := time.Now().Add(time.Duration(timeoutSeconds+15) * time.Second)
+	for time.Now().Before(deadline) {
+		if rawResult, err := os.ReadFile(resultPath); err == nil {
+			var result interactiveResult
+			if json.Unmarshal(rawResult, &result) == nil {
+				_ = os.Remove(jobPath)
+				_ = os.Remove(resultPath)
+				output := result.Output
+				if len(output) > 8<<20 {
+					output = output[:8<<20] + "\n[truncated]"
+				}
+				return result.ExitCode, output, nil
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	_ = os.Remove(jobPath)
+	return 124, "", fmt.Errorf("interactive runner timed out (task ele-a-be-interactive-runner)")
 }
 
 type limitedWriter struct {

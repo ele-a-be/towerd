@@ -46,6 +46,7 @@ type Config struct {
 	ApolloConfigDir     string   `json:"apollo_config_dir"`
 	ApolloService       string   `json:"apollo_service"`
 	OpsDir              string   `json:"ops_dir"`
+	DataDir             string   `json:"data_dir"`
 	BackupDir           string   `json:"backup_dir"`
 }
 
@@ -75,6 +76,7 @@ func defaultConfig() Config {
 		ApolloConfigDir: `C:\Program Files\Apollo\config`,
 		ApolloService:   "ApolloService",
 		OpsDir:          `C:\ProgramData\towerd\ops`,
+		DataDir:         `C:\ProgramData\towerd\data`,
 		BackupDir:       `C:\ProgramData\towerd\backups`,
 	}
 }

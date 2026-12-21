@@ -29,6 +29,8 @@ const (
 	forcePath  = `C:\ProgramData\towerd\force-mode.txt`
 )
 
+const towerdVersion = "0.2.0"
+
 type Config struct {
 	VMName              string   `json:"vm_name"`
 	PollIntervalSeconds int      `json:"poll_interval_seconds"`
@@ -39,6 +41,12 @@ type Config struct {
 	ForceModeFile       string   `json:"force_mode_file"`
 	LogFile             string   `json:"log_file"`
 	StatusFile          string   `json:"status_file"`
+	APIListen           string   `json:"api_listen"`
+	APITokenFile        string   `json:"api_token_file"`
+	ApolloConfigDir     string   `json:"apollo_config_dir"`
+	ApolloService       string   `json:"apollo_service"`
+	OpsDir              string   `json:"ops_dir"`
+	BackupDir           string   `json:"backup_dir"`
 }
 
 func defaultConfig() Config {
@@ -58,10 +66,16 @@ func defaultConfig() Config {
 			"LeagueClientUxRender.exe",
 			"LeagueCrashHandler64.exe",
 		},
-		ApolloProcess:  "sunshine",
-		ForceModeFile:  forcePath,
-		LogFile:        logPath,
-		StatusFile:     statusPath,
+		ApolloProcess:   "sunshine",
+		ForceModeFile:   forcePath,
+		LogFile:         logPath,
+		StatusFile:      statusPath,
+		APIListen:       "0.0.0.0:47991",
+		APITokenFile:    `C:\ProgramData\towerd\api-token`,
+		ApolloConfigDir: `C:\Program Files\Apollo\config`,
+		ApolloService:   "ApolloService",
+		OpsDir:          `C:\ProgramData\towerd\ops`,
+		BackupDir:       `C:\ProgramData\towerd\backups`,
 	}
 }
 
@@ -398,6 +412,11 @@ func (p *serviceProgram) Execute(_ []string, requests <-chan svc.ChangeRequest, 
 		daemon.run(ctx)
 		close(done)
 	}()
+	apiDone := make(chan struct{})
+	go func() {
+		daemon.startAPI(ctx)
+		close(apiDone)
+	}()
 	changes <- svc.Status{State: svc.Running, Accepts: accepts}
 	for {
 		select {
@@ -409,9 +428,12 @@ func (p *serviceProgram) Execute(_ []string, requests <-chan svc.ChangeRequest, 
 				changes <- svc.Status{State: svc.StopPending}
 				cancel()
 				<-done
+				<-apiDone
 				return false, 0
 			}
 		case <-done:
+			cancel()
+			<-apiDone
 			return false, 0
 		}
 	}
@@ -419,7 +441,7 @@ func (p *serviceProgram) Execute(_ []string, requests <-chan svc.ChangeRequest, 
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "version" {
-		fmt.Println("towerd 0.1.0")
+		fmt.Println("towerd " + towerdVersion)
 		return
 	}
 	isService, err := svc.IsWindowsService()
@@ -436,5 +458,11 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	apiDone := make(chan struct{})
+	go func() {
+		daemon.startAPI(ctx)
+		close(apiDone)
+	}()
 	daemon.run(ctx)
+	<-apiDone
 }

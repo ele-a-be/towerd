@@ -38,3 +38,26 @@ Console/debug run: `C:\ProgramData\towerd\towerd.exe` (Ctrl+C to stop).
 ```sh
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o towerd.exe .
 ```
+
+## Ops API (0.2.0)
+
+`towerd` also serves an authenticated HTTP API on `api_listen` (default
+`0.0.0.0:47991`) with a bearer token read from `api_token_file`
+(`C:\ProgramData\towerd\api-token`). Endpoints:
+
+- `GET /healthz` (unauthenticated): service health and version.
+- `GET /api/status`: current busy/reason/VM state/force mode.
+- `GET /api/metrics`: status, `nvidia-smi` GPU metrics, relevant processes,
+  Apollo service state and active stream detection.
+- `POST /api/apollo/restart`: restart `apollo_service`.
+- `POST /api/config/apply`: atomically apply allowlisted Apollo config files
+  (`sunshine.conf`, `apps.json`) and ops scripts (`ops/*.ps1`) with timestamped
+  backups; optionally restart Apollo.
+- `POST /api/ops/run`: run an allowlisted script from `ops_dir` with separate
+  arguments and a timeout (no shell interpolation).
+- `POST /api/tower/force-mode`: set `busy`, `idle` or `auto`.
+- `POST /api/admin/update`: download a pinned `ele-a-be/towerd` release asset,
+  verify its SHA-256 and self-update via a detached PowerShell helper.
+
+Config additions (defaults): `api_listen`, `api_token_file`,
+`apollo_config_dir`, `apollo_service`, `ops_dir`, `backup_dir`.
